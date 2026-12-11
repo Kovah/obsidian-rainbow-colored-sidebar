@@ -1,10 +1,19 @@
-import {App, Plugin, PluginSettingTab, Setting, AbstractInputSuggest} from 'obsidian';
+import {App, Plugin, PluginSettingTab, Setting, AbstractInputSuggest, Platform, requireApiVersion} from 'obsidian';
 import {schemeCategoryNames, schemeCategoryOrder, schemes} from './color-schemes';
 
 interface RainbowColoredSidebarSettings {
 	scheme: string;
 	increaseContrast: boolean;
 	folderList: string[];
+}
+
+interface NativeExplorer {
+	tree: HTMLElement;
+	doc: Document;
+	win: Window;
+	style: HTMLStyleElement;
+	timer: number | undefined;
+	observer: MutationObserver;
 }
 
 const DEFAULT_SETTINGS: RainbowColoredSidebarSettings = {
@@ -19,10 +28,8 @@ export default class RainbowColoredSidebar extends Plugin {
 	mutationTimeout: number | null = null;
 	mutationTimeoutWindow: Window | null = null;
 
-	// The file explorer always lives in the main vault window, never in a
-	// popped-out window. Settings can open in its own OS window, where
-	// `activeDocument` resolves to the wrong document, so styling writes
-	// silently land on a document the sidebar never renders in.
+	private nativeExplorer: NativeExplorer | null = null;
+
 	get mainDocument(): Document {
 		return this.app.workspace.containerEl.ownerDocument;
 	}
@@ -30,27 +37,90 @@ export default class RainbowColoredSidebar extends Plugin {
 	async onload() {
 		await this.loadSettings();
 
-		this.app.workspace.onLayoutReady(this.boot.bind(this));
+		this.app.workspace.onLayoutReady(() => {
+			void this.boot();
+			this.startNativeSidebar();
+		});
 		this.registerEvent(this.app.workspace.on('layout-change', this.boot.bind(this)));
 
 		this.addSettingTab(new RainbowColoredSidebarSettingTab(this.app, this));
 	}
 
 	async boot() {
-		await this.setColorScheme();
+		this.setColorScheme();
 		await this.setFolderStyling();
 		this.registerFileTreeObserver();
 	}
 
+	private startNativeSidebar() {
+		if (!Platform.isPhone || !requireApiVersion('1.16.0')) return;
+		const win = this.mainDocument.defaultView;
+		if (!win) return;
+		const refresh = () => this.refreshNativeExplorer();
+		refresh();
+		// The drawer can move into a separate document without a workspace layout change.
+		this.registerInterval(win.setInterval(refresh, 500));
+	}
+
+	private refreshNativeExplorer() {
+		const tree = this.app.workspace.getLeavesOfType('file-explorer')
+			.map(leaf => leaf.view.containerEl)
+			.find(el => el.isConnected && el.ownerDocument !== this.mainDocument);
+		if (tree && tree === this.nativeExplorer?.tree && tree.ownerDocument === this.nativeExplorer.doc) return;
+		this.detachNativeExplorer();
+		if (!tree) return;
+
+		const doc = tree.ownerDocument;
+		const win = doc.defaultView;
+		if (!win) return;
+		const style = doc.createElement('style');
+		const restyle = () => {
+			win.clearTimeout(explorer.timer);
+			explorer.timer = win.setTimeout(() => {
+				if (this.nativeExplorer === explorer && tree.ownerDocument === doc) {
+					this.setColorScheme(doc);
+					void this.setFolderStyling(tree, explorer);
+				}
+			}, 100);
+		};
+		const observer = new win.MutationObserver(restyle);
+		const explorer: NativeExplorer = {tree, doc, win, style, timer: undefined, observer};
+		this.nativeExplorer = explorer;
+		explorer.observer.observe(tree, {childList: true, subtree: true});
+		restyle();
+
+		// Supply the plugin stylesheet to the sidebar even when Obsidian loads it only in the main document.
+		const dir = this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+		this.app.vault.adapter.read(`${dir}/styles.css`).then(css => {
+			if (this.nativeExplorer !== explorer) return;
+			style.textContent = css;
+			doc.head.appendChild(style);
+		}).catch(error => console.warn('Rainbow-Colored Sidebar: could not load sidebar styles', error));
+	}
+
+	private detachNativeExplorer() {
+		const explorer = this.nativeExplorer;
+		if (!explorer) return;
+		this.nativeExplorer = null;
+		explorer.observer.disconnect();
+		explorer.win.clearTimeout(explorer.timer);
+		explorer.style.remove();
+		this.resetFolderStyling(explorer.tree);
+		this.clearColorScheme(explorer.doc);
+	}
+
+	private clearColorScheme(doc: Document) {
+		for (let index = 1; index <= schemes[this.settings.scheme].colors.length; index++) {
+			doc.documentElement.style.removeProperty(`--rcs-color-${index}`);
+		}
+		doc.documentElement.removeAttribute('data-rcs-a11y');
+	}
+
 	onunload() {
+		this.detachNativeExplorer();
 		this.mutationObserver?.disconnect();
 		this.clearMutationTimeout();
-		const doc = this.mainDocument;
-
-		schemes[this.settings.scheme].colors.forEach((color, index) => {
-			doc.documentElement.style.removeProperty(`--rcs-color-${index + 1}`);
-		});
-		doc.documentElement.removeAttribute('data-rcs-a11y');
+		this.clearColorScheme(this.mainDocument);
 
 		this.resetFolderStyling();
 	}
@@ -61,14 +131,19 @@ export default class RainbowColoredSidebar extends Plugin {
 
 	async saveSettings() {
 		await this.saveData(this.settings);
-		await this.setColorScheme();
+		this.setColorScheme();
 		this.resetFolderStyling();
 		await this.setFolderStyling();
+		const explorer = this.nativeExplorer;
+		if (explorer) {
+			this.setColorScheme(explorer.doc);
+			this.resetFolderStyling(explorer.tree);
+			await this.setFolderStyling(explorer.tree, explorer);
+		}
 	}
 
-	async setColorScheme() {
+	setColorScheme(doc = this.mainDocument) {
 		// Add the actual colors as CSS variables to the document root
-		const doc = this.mainDocument;
 		const newScheme = schemes[this.settings.scheme].colors;
 		newScheme.forEach((color, index) => {
 			doc.documentElement.style.setProperty(`--rcs-color-${index + 1}`, color);
@@ -81,8 +156,7 @@ export default class RainbowColoredSidebar extends Plugin {
 		}
 	}
 
-	async setFolderStyling() {
-		const doc = this.mainDocument;
+	async setFolderStyling(root: ParentNode = this.mainDocument, explorer?: NativeExplorer) {
 		const colorCount = schemes[this.settings.scheme].colors.length;
 
 		// Get all folders from the root path, child folders are not needed here
@@ -95,11 +169,12 @@ export default class RainbowColoredSidebar extends Plugin {
 				numeric: true,
 				caseFirst: 'lower'
 			}));
+		if (explorer && this.nativeExplorer !== explorer) return;
 		if (folders) {
 			for (let i = 0; i < folders.length; i++) {
 				// Add rcs-item-x classes to all folders based on data-path with the active scheme repeating indefinitely
 				const classIndex = (i % colorCount) + 1;
-				doc.querySelector(`[data-path="${folders[i]}"]`)?.parentElement?.classList.add(`rcs-item-${classIndex}`);
+				root.querySelector(`[data-path="${folders[i]}"]`)?.parentElement?.classList.add(`rcs-item-${classIndex}`);
 			}
 		}
 
@@ -109,11 +184,12 @@ export default class RainbowColoredSidebar extends Plugin {
 			for (let i = 0; i < sub_folders.length; i++){
 				const ext = (await this.app.vault.adapter.list(sub_folders[i])).folders
 					.filter((folder) => folder !== this.app.vault.configDir);
+				if (explorer && this.nativeExplorer !== explorer) return;
 
 				// Try to obtain the index of rcs-item that parent using
 				const parent_folder = sub_folders[i].split("/")[0];
 				let parent_rcs_index: string | undefined;
-				const parentElement = doc.querySelector(`[data-path="${parent_folder}"]`)?.parentElement;
+				const parentElement = root.querySelector(`[data-path="${parent_folder}"]`)?.parentElement;
 				if (parentElement) {
 					parent_rcs_index = Array.from(parentElement.classList)
 						.find((item) => /^rcs-item-\d+$/.test(item));
@@ -124,8 +200,8 @@ export default class RainbowColoredSidebar extends Plugin {
 
 						for (let j=0; j < ext.length; j++){
 							const classIndex = ((new_rcs_index + 1 + j) % colorCount) + 1;
-							doc.querySelector(`[data-path="${ext[j]}"]`)?.parentElement?.classList.add(`rcs-item-${classIndex}`);
-							doc.querySelector(`[data-path="${ext[j]}"]`)?.parentElement?.classList.add('rcs-sub-item');
+							root.querySelector(`[data-path="${ext[j]}"]`)?.parentElement?.classList.add(`rcs-item-${classIndex}`);
+							root.querySelector(`[data-path="${ext[j]}"]`)?.parentElement?.classList.add('rcs-sub-item');
 						}
 					}
 				}
@@ -133,9 +209,9 @@ export default class RainbowColoredSidebar extends Plugin {
 		}
 	}
 
-	resetFolderStyling() {
+	resetFolderStyling(root: ParentNode = this.mainDocument) {
 		// Remove all previously added rcs- classes from items in the file explorer to get a clean state to work with
-		this.mainDocument.querySelectorAll('.tree-item[class*="rcs-"]').forEach(item => {
+		root.querySelectorAll('.tree-item[class*="rcs-"]').forEach(item => {
 			Array.from(item.classList).filter(cls => cls.startsWith('rcs-'))
 				.forEach(cls => item.classList.remove(cls));
 		});
